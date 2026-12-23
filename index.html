@@ -465,7 +465,7 @@ function current(dt,head){
  head.x=clamp(head.x+(dx*.28+dy)*force,0,W);
  head.y=clamp(head.y+(dy*.28-dx)*force,0,H);
  if(d<radius*.73&&!v.hit){
-  v.hit=true;round.combo=0;round.hits++;speed*=.4;ring(v.x,v.y);chime(0);
+  v.hit=true;round.combo=0;round.hits++;speed*=.4;ring(v.x,v.y);waterSound();
   notify('Водоворот · комбо сброшено')
  }
 }
@@ -474,12 +474,12 @@ function collect(p,byFriend){
  r.count++;r.combo++;r.top=max(r.top,r.combo);r.last=elapsed;
  if(byFriend)r.helper++;
  score+=min(10,r.combo)*(p.kind==='gold'?2:1);
- burst(p.x,p.y);chime(min(8,r.combo-1));
+ burst(p.x,p.y);pickup(r,p.x,p.kind);
  if(p.kind==='time'){r.limit+=2;notify('+2 секунды')}
  if(p.kind==='gem'){r.extra+=5;notify('+5 жемчужин')}
  if(p.kind==='light')place();
  if(r.combo%5===0){
-  blooms.push({x:p.x,y:p.y,t:0});burst(p.x,p.y,42);chime(7,.12);chime(8,.23);
+  blooms.push({x:p.x,y:p.y,t:0});burst(p.x,p.y,42);
   r.partner=elapsed+6;
   if(r.combo===5)notify('×5 · Напарник на 6 секунд')
  }
@@ -716,22 +716,137 @@ function paint(){
  for(let p of dust){let f=1-p.t/p.life;quad(star,p.x,p.y,p.r*f,p.r*f,p.t*3,f,[1,.87,.43])}
  blend()
 }
-const notes=[293.66,369.99,440,493.88,587.33,739.99,880,987.77,1174.66];
-let audio,lastNote=-1;
-function unlock(){
- if(!sound||!window.AudioContext)return;
- if(!audio)audio=new AudioContext();
- if(audio.state==='suspended')audio.resume()
+// Original score in D major pentatonic. Music follows the audio clock,
+// independently of frame rate. A beat has two eighth-note steps.
+let audio=null,mix=null,lastNote=-1;
+const eighth=60/76/2;
+const harmony=[
+ [38,50,57,64,66],[45,52,59,62,69],[35,47,54,62,66],[43,50,57,59,66],
+ [40,52,59,62,66],[47,54,57,62,66],[43,50,57,62,71],[45,52,57,59,64]
+];
+const themes=[
+ [[69,0,74,0,76,78,0,0],[0,76,0,0,71,0,69,0],[66,0,71,74,0,0,0,69],[0,0,66,0,64,0,0,0]],
+ [[66,0,0,0,69,0,0,71],[0,0,64,0,0,0,0,0],[62,0,0,66,0,0,69,0],[0,0,0,0,64,0,0,0]],
+ [[74,76,0,78,0,0,81,0],[0,78,0,76,0,74,0,0],[71,0,74,0,69,71,0,0],[66,0,0,69,0,0,0,0]]
+];
+function gainTo(ctx,parent,value){
+ const g=ctx.createGain();g.gain.value=value;g.connect(parent);return g
 }
-function chime(n,delay=0){
- if(!audio||!sound)return;
- let t=audio.currentTime+delay;
- for(let k of [1,2.01,3.98]){
-  let osc=audio.createOscillator(),gain=audio.createGain();osc.frequency.value=notes[n%notes.length]*k;
-  gain.gain.setValueAtTime(.0001,t);gain.gain.exponentialRampToValueAtTime(.133/(k*k),t+.016);gain.gain.exponentialRampToValueAtTime(.0001,t+2.55/k);
-  osc.connect(gain);gain.connect(audio.destination);osc.start(t);osc.stop(t+2.6/k)
+function mixer(ctx){
+ const master=gainTo(ctx,ctx.destination,0);
+ const comp=ctx.createDynamicsCompressor();
+ for(const [key,value] of Object.entries({threshold:-14,knee:10,ratio:5,attack:.006,release:.26}))comp[key].value=value;
+ comp.connect(master);
+ const bus=gainTo(ctx,comp,1);
+ // A quiet, asymmetric echo leaves space for the next note.
+ for(const side of [-1,1]){
+  const echo=ctx.createDelay(1),filter=ctx.createBiquadFilter(),pan=ctx.createStereoPanner();
+  echo.delayTime.value=eighth*(side>0?1.5:1.04);pan.pan.value=side*.65;
+  filter.frequency.value=1850;filter.Q.value=.15;
+  bus.connect(echo);echo.connect(filter);
+  filter.connect(gainTo(ctx,echo,.22));filter.connect(gainTo(ctx,pan,.145));pan.connect(comp)
+ }
+ const voices={};
+ for(const [name,partials] of Object.entries({felt:[0,1,.28,.075,.035,.01],silk:[0,1,.12,.04],wood:[0,1,.24,.046,.09,.024,.011]})){
+  voices[name]=ctx.createPeriodicWave(new Float32Array(partials.length),Float32Array.from(partials))
+ }
+ return {master,bus,voices,step:0,next:ctx.currentTime+.035,lastDrop:-1,level:-1}
+}
+function setLevel(){
+ if(!mix)return;
+ const quiet=!sound||document.hidden||mode==='pause'||(panel.open&&panel.querySelector('video'));
+ const level=quiet?0:.84;
+ if(mix.level===level)return;
+ mix.level=level;const now=audio.currentTime;
+ mix.master.gain.cancelScheduledValues(now);
+ mix.master.gain.setTargetAtTime(level,now,level ? .13 : .028)
+}
+function unlock(){
+ if(!sound||document.hidden||!window.AudioContext)return;
+ try{
+  if(!audio){
+   audio=new AudioContext();mix=mixer(audio);
+   setInterval(scheduleMusic,85)
+  }
+  if(audio.state!=='running')audio.resume().catch(()=>{});
+  setLevel();scheduleMusic()
+ }catch{sound=false}
+}
+function tone(note,t,length,level,attack,pan,voice='felt',detune=0){
+ const osc=audio.createOscillator(),pos=audio.createStereoPanner(),env=gainTo(audio,pos,0);
+ osc.setPeriodicWave(mix.voices[voice]);osc.frequency.value=440*2**((note-69)/12);osc.detune.value=detune;
+ pos.pan.value=pan;pos.connect(mix.bus);osc.connect(env);
+ const g=env.gain;
+ g.setValueAtTime(0,t);g.linearRampToValueAtTime(level,t+attack);
+ g.exponentialRampToValueAtTime(level*.38,t+attack+(length-attack)*.23);
+ g.exponentialRampToValueAtTime(.00005,t+length);
+ osc.start(t);osc.stop(t+length+.01);
+ osc.onended=()=>{osc.disconnect();env.disconnect();pos.disconnect()}
+}
+function musicStep(step,t){
+ const beat=step%8,bar=Math.floor(step/8),chord=harmony[bar%8];
+ const theme=themes[scene]||themes[0],melody=theme[bar%4];
+ const active=mode==='play'||movie?.best;
+ if(!beat){
+  tone(chord[0],t,4.1,.063,.17,0,'silk');
+  for(let i=1;i<chord.length;i++){
+   const pan=i%2?.42:-.42;
+   tone(chord[i],t+.035*i,5.7,.027,.88,pan,'silk',i%2?-4:4)
+  }
+ }
+ if(beat===0||beat===3||beat===6){
+  const n=chord[beat===0?1:beat===3?2:3];
+  tone(n,t,2.1,beat?.035:.051,.024,-.24,'felt')
+ }
+ let n=melody[beat];
+ if(bar%8>=4&&n&&beat>=4)n=[69,66,71,74][bar%4];
+ if(n&&!(bar%16>=12&&beat>3)){
+  tone(n,t,2.65,(active?.039:.06)*(beat%2?.72:1),.018,.23,'wood');
+  tone(n+12,t+.009,1.35,.007,.054,-.24,'silk',-5)
+ }
+ if(mode==='play'&&round.fever>elapsed&&beat%2===1){
+  tone(chord[1+(beat-1)/2]+12,t,1.58,.027,.046,(beat-4)*.16,'silk')
  }
 }
+function scheduleMusic(){
+ if(!mix||audio.state!=='running'||!mix.level)return;
+ const t=audio.currentTime;
+ if(mix.next<t)mix.next=t+.02;
+ while(mix.next<t+.24){musicStep(mix.step++,mix.next);mix.next+=eighth}
+}
+function chime(n,delay=0){
+ if(!mix||!sound)return;
+ const t=audio.currentTime+.008+delay;
+ tone([57,59,62,64,66,69,71,74,76][n],t,1.68,.057,.018,.13,'felt')
+}
+function pickup(r,x,kind){
+ if(!mix||!sound||audio.currentTime-mix.lastDrop<.105)return;
+ mix.lastDrop=audio.currentTime;
+ const t=mix.lastDrop+.009,pan=clamp(x/W-.5,-.5,.5);
+ const motif=[62,66,69,71,74,69,66,64,69,76,74,71,69,66,62,64];
+ const n=motif[(r.combo-1)%motif.length];
+ tone(n,t,1.06,kind==='gold'?.048:.061,.013,pan,'wood');
+ if(kind==='gem'||kind==='time')tone(n+12,t+.095,.98,.024,.024,-pan,'silk');
+ if(r.combo%5===0)tone(r.combo%10?74:81,t+.155,2.05,.038,.043,-pan,'felt')
+}
+function waterSound(){
+ if(!mix||!sound)return;
+ const t=audio.currentTime+.015;
+ tone(52,t,1.24,.058,.068,-.2,'silk');tone(45,t+.1,1.55,.049,.12,.1,'silk')
+}
+// Only the game mix is routed to the exported clip. No microphone access.
+function audioForVideo(stream,duration){
+ if(!sound||!mix||!audio.createMediaStreamDestination)return null;
+ const sink=audio.createMediaStreamDestination(),fade=gainTo(audio,sink,0);
+ const t=audio.currentTime;
+ fade.gain.setValueAtTime(0,t);fade.gain.linearRampToValueAtTime(2.2,t+.22);
+ fade.gain.setValueAtTime(2.2,t+duration-.52);fade.gain.linearRampToValueAtTime(0,t+duration-.04);
+ mix.master.connect(fade);
+ const track=sink.stream.getAudioTracks()[0];stream.addTrack(track);
+ return ()=>{mix.master.disconnect(fade);fade.disconnect();stream.removeTrack(track);track.stop()}
+}
+document.addEventListener('pointerdown',e=>{if(!e.target.closest('#sound')&&!mix)unlock()},{passive:true});
+document.addEventListener('keydown',e=>{if(e.key==='Enter'||e.code==='Space')unlock()});
 function positionFor(kind){
  const block=kind==='vortex',factor=mobile()?1.02:1.28;
  for(let i=0;i<80;i++){
@@ -901,7 +1016,7 @@ function action(a){
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>openPage(b.dataset.go));
 inside.onclick=e=>{let b=e.target.closest('button[data-do]');if(b)action(b.dataset.do)};
 $('#close').onclick=()=>panel.close();
-panel.onclose=()=>{pageName='';wallet();if(mode==='film')filmUI()};
+panel.onclose=()=>{panel.querySelector('video')?.pause();setLevel();pageName='';wallet();if(mode==='film')filmUI()};
 panel.onclick=e=>{if(e.target===panel&&!inside.contains(e.target)){
  let r=panel.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)panel.close()
 }};
@@ -949,8 +1064,9 @@ function leaveFilm(){
 }
 $('#leave').onclick=leaveFilm;
 $('#capture').onclick=()=>beginMovie(false);
-function supportedType(){
- return window.MediaRecorder&&['video/mp4;codecs=avc1.42E01F','video/mp4','video/webm;codecs=vp9','video/webm'].find(t=>MediaRecorder.isTypeSupported(t))
+function supportedType(withAudio=false){
+ const types=withAudio?['video/mp4;codecs=avc1.42E01F,mp4a.40.2','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm']:['video/mp4;codecs=avc1.42E01F','video/mp4','video/webm;codecs=vp9','video/webm'];
+ return window.MediaRecorder&&types.find(t=>MediaRecorder.isTypeSupported(t))
 }
 function clipMenu(){
  track('clip_open');pageName='clip';
@@ -958,13 +1074,13 @@ function clipMenu(){
  (samples.length&&supportedType()&&canvas.captureStream?btn('record','Собрать ролик 9:16','play'):'<p>Запись видео в этом браузере недоступна.</p>')+
  btn('link','Поделиться результатом','plain'))
 }
-function videoReady(){
+function videoReady(withAudio){
  let share=navigator.canShare?.({files:[lastFile]});
  if(clipUrl)URL.revokeObjectURL(clipUrl);
  clipUrl=URL.createObjectURL(lastFile);
  show('Твой ролик','<video playsinline controls src="'+clipUrl+'"></video>'+
  (share?btn('share','Поделиться','play'):'')+btn('save','Скачать '+lastFile.name.split('.').pop().toUpperCase(),share?'plain':'play')+
- '<p class="note">9:16 · 720 × 1280 · без звука</p>')
+ '<p class="note">9:16 · 720 × 1280 · '+(withAudio?'с музыкой':'без звука')+'</p>');setLevel()
 }
 async function sendClip(kind){
  try{
@@ -985,25 +1101,33 @@ function beginMovie(best){
  if(movie)return;
  const type=supportedType();
  if(!type||!canvas.captureStream){toast('Запись недоступна в этом браузере');return}
- let stream;
+ unlock();let stream,release;
  try{
   let ctx=bitmap(720,1280);stream=ctx.canvas.captureStream(30);
-  const rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:5600000}),pieces=[];
+  const musicType=supportedType(true),pieces=[];
+  let rec;
+  if(sound&&musicType){
+   try{
+    release=audioForVideo(stream,best?7.8:10);
+    if(release)rec=new MediaRecorder(stream,{mimeType:musicType,videoBitsPerSecond:5600000,audioBitsPerSecond:128000})
+   }catch{release?.();release=null}
+  }
+  if(!rec)rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:5600000});
   const job={best,ctx,rec,stream,at:0,ix:0,duration:best?7.8:10,discard:false};
   rec.ondataavailable=e=>{if(e.data.size)pieces.push(e.data)};
   rec.onerror=()=>{job.discard=true;toast('Ошибка записи видео');stopMovie(true)};
   rec.onstop=()=>{
-   stream.getTracks().forEach(t=>t.stop());
+   release?.();stream.getTracks().forEach(t=>t.stop());
    if(job.discard)return;
    if(!pieces.length){toast('Браузер не записал видео');return}
    const mime=rec.mimeType.split(';')[0]||type.split(';')[0];
    lastFile=new File(pieces,['KOI.',mime.includes('mp4')?'mp4':'webm'].join(''),{type:mime});
-   track('clip_created');videoReady()
+   track('clip_created');videoReady(!!release)
   };
   rec.start();movie=job;track('clip_started');clearTimeout(filmTimer);
   $('#cinema').hidden=false;$('#cinema').classList.remove('faded');$('#capture').disabled=true;$('#leave').textContent='Отмена';
   $('main').hidden=true;$('header').hidden=true;$('#toast').hidden=true
- }catch(e){stream?.getTracks().forEach(t=>t.stop());toast('Не удалось запустить запись')}
+ }catch(e){release?.();stream?.getTracks().forEach(t=>t.stop());toast('Не удалось запустить запись')}
 }
 function stopMovie(cancel=false){
  let m=movie;if(!m)return;
@@ -1020,8 +1144,11 @@ function recordFrame(now){
  let c=m.ctx,p;
  if(m.best&&t<6){
   while(m.ix+1<samples.length&&samples[m.ix+1].elapsed-samples[0].elapsed<=t)m.ix++;
-  p=samples[m.ix];drawSample(p)
+  p=samples[m.ix];drawSample(p);
+  if(m.lastCount!=null&&p.round.count>m.lastCount)pickup(p.round,p.chain[0].x*W/p.W,'light');
+  m.lastCount=p.round.count
  }
+ if(m.best&&t>=6&&!m.resolved){m.resolved=true;chime(2);chime(4,.25);chime(7,.51)}
  let w=canvas.width,h=canvas.height,cw=min(w,h*9/16),ch=cw*16/9;
  if(p&&abs(p.W/p.H-W/H)>.015){
   // Replay projects the original pond to the current viewport. Crop in original coordinates.
@@ -1042,6 +1169,7 @@ function recordFrame(now){
  $('#capture').textContent='Запись · '+Math.ceil(m.duration-t)+' с'
 }
 function controls(){
+ setLevel();
  if(document.activeElement.tagName==="BUTTON"&&document.activeElement!==$("#sound"))document.activeElement.blur();
  let live=mode==='play'||mode==='pause',menu=mode==='menu';
  document.body.dataset.mode=mode;
@@ -1070,7 +1198,7 @@ function finish(){
  if(mode!=='play')return;reward();bestMoment();
  mode='end';let best=score>record;record=max(score,record);try{localStorage.koiBest=record}catch{}
  $('#result strong').textContent=score;$('#result span').textContent=best?'Новый рекорд!':'Время вышло';
- controls();[0,2,4,6,8].forEach((n,i)=>chime(n,.14*i));burst(W/2,H/2,120)
+ controls();[0,4,3,2].forEach((n,i)=>chime(n,.23*i));burst(W/2,H/2,120)
 }
 function pause(){
  if(mode!=='play')return;mode='pause';keys.clear();$('#result strong').textContent='Ⅱ';$('#result span').textContent='Пауза';controls()
@@ -1080,7 +1208,7 @@ $('#pause').onclick=pause;
 $('#home').onclick=()=>{if(mode==='pause')track('abandoned');mode='menu';samples=[];controls()};
 $('#sound').onclick=()=>{
  sound=!sound;try{localStorage.koiSound=sound?'on':'off'}catch{}
- if(sound){unlock();chime(3)}else if(audio)audio.suspend();controls()
+ if(sound){unlock();chime(3)}controls()
 };
 $('#full').onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()}catch{}};
 function steer(e){
@@ -1106,7 +1234,7 @@ window.onkeydown=e=>{
  }
 };
 window.onkeyup=e=>keys.delete(e.key);
-document.onvisibilitychange=()=>{if(document.hidden){pause();if(movie)stopMovie(true)}else wallet()};
+document.onvisibilitychange=()=>{if(document.hidden){pause();if(movie)stopMovie(true)}else wallet();setLevel()};
 window.onresize=resize;resize();controls();track('visits');if(temporary)toast('Сохранение на устройстве недоступно');
 let previous=0;
 function frame(now){
